@@ -1,7 +1,8 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
-const {chromium}=require('C:/Users/cndws/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
-const ROOT='F:/uv/text-to-image';
+const path=require('node:path');
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
+const ROOT=process.env.MOSS_ROOT||path.resolve(__dirname,'..','..');
 const BASE='http://127.0.0.1:5173';
 const PASSWORD='QA-only-local-fixture-42!'; // isolated QA database only
 (async()=>{

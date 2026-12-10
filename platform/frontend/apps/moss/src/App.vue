@@ -2,10 +2,10 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { VbenAdminLayout } from '@vben-core/layout-ui';
 import { VbenButton } from '@vben-core/shadcn-ui';
-import { NConfigProvider, NInput, NInputNumber, NSelect, NButton, NModal, NTag, NAlert, NPopconfirm, NPagination, darkTheme, zhCN, dateZhCN } from 'naive-ui';
-import { ApiClient, ApiError, type User, type Session, type Job, type JobList, type EngineStatus } from './api';
+import { NConfigProvider, NInput, NInputNumber, NSelect, NButton, NModal, NTag, NAlert, NPopconfirm, NPagination, NRate, darkTheme, zhCN, dateZhCN } from 'naive-ui';
+import { ApiClient, ApiError, type User, type Session, type Job, type JobList, type EngineStatus, type ModelProfile, type Template } from './api';
 import GenerationWaiting from './GenerationWaiting.vue';
-import { aspectOptions, defaultAspect, inferAspect, aspectDimensions, type AspectRatio } from './aspect';
+import { aspectOptionsFor, setAspectSizes, defaultAspect, inferAspect, aspectDimensions, type AspectRatio } from './aspect';
 import { canEnterWorkspace, changeOwnPassword } from './auth';
 import { startTheme, type ThemeMode, type EffectiveTheme } from './theme';
 
@@ -21,6 +21,23 @@ const jobs = ref<Job[]>([]), total = ref(0), currentPage = ref(1), filter = ref<
 const selected = ref<Job|null>(null), detailOpen=ref(false), status=ref<EngineStatus|null>(null);
 const users = ref<User[]>([]), userForm=reactive({username:'',password:''}), resetUser=ref<User|null>(null), resetPassword=ref('');
 const form=reactive({prompt:'',negative_prompt:'',steps:8,seed:null as number|null,aspect_ratio:defaultAspect(window.innerWidth)});
+const aspectOptions=computed(()=>aspectOptionsFor());
+const stepNames:Record<number,string>={8:'快速探索',16:'均衡创作',20:'细节优先',30:'极致细节'};
+const stepOptions=ref([{label:'8 步 · 快速探索',value:8},{label:'16 步 · 均衡创作',value:16},{label:'20 步 · 细节优先',value:20}]);
+async function loadModelProfile(){
+ try{
+  const profile=await api.request<ModelProfile>('/model');
+  setAspectSizes(profile.sizes);
+  stepOptions.value=profile.steps.map(step=>({label:`${step} 步 · ${stepNames[step]??'自定义'}`,value:step}));
+  if(!profile.steps.includes(form.steps))form.steps=profile.default_steps;
+ }catch{/* 模型能力接口不可用时沿用默认 MOSS 档案，不阻塞工作台 */}
+}
+const templates=ref<Template[]>([]),selectedTemplate=ref<string|null>(null);
+const feedback=reactive({rating:0,category:'none',note:''});
+const templateOptions=computed(()=>templates.value.map(t=>({label:t.name,value:t.id})));
+const feedbackCategories=[{label:'不指定',value:'none'},{label:'主题不符',value:'off_topic'},{label:'构图不佳',value:'composition'},{label:'画面瑕疵',value:'artifact'},{label:'其他',value:'other'}];
+const errorLabels:Record<string,string>={timeout:'生成超时',engine_offline:'推理服务离线',oom:'显存不足',param_invalid:'参数不被接受',model_load_failed:'模型加载失败',workflow_invalid:'工作流配置异常',result_invalid:'生成结果无效',storage_failed:'作品保存失败',engine_lost:'推理记录丢失',inference_failed:'推理执行失败',submit_unknown:'提交结果待核对',not_submitted:'任务未提交',artifact_missing:'作品文件缺失',cancelled:'已取消',engine_crashed:'推理进程退出',stopped:'任务已停止',engine_error:'生成失败',engine_unsafe:'推理状态待核对',internal:'服务内部错误'};
+function errorText(job:Job|null){return job?.error??(job?.error_code?(errorLabels[job.error_code]??'生成失败'):'生成失败');}
 const drafting=ref(false);
 const formDimensions=computed(()=>aspectDimensions(form.aspect_ratio));
 const previewDimensions=computed(()=>selected.value ? {width:selected.value.width,height:selected.value.height}:formDimensions.value);
@@ -46,9 +63,19 @@ async function login() {
  await run(async()=>{const session=await api.request<Session>('/auth/login',{method:'POST',body:{username:username.value,password:password.value}});user.value=session.user;password.value='';ownPassword.current='';ownPassword.next='';ownPassword.confirm='';await refresh();});
 }
 async function logout() {await run(async()=>{await api.request('/auth/logout',{method:'POST'});api.csrfToken='';user.value=null;jobs.value=[];selected.value=null;status.value=null;page.value='studio';ownPassword.current='';ownPassword.next='';ownPassword.confirm='';await loadBootstrap();});}
+async function loadTemplates() {
+ if(templates.value.length)return;
+ try {templates.value=(await api.request<{items:Template[]}>('/templates')).items;} catch {}
+}
+function applyTemplate(id:string|null) {
+ selectedTemplate.value=id;const template=templates.value.find(item=>item.id===id);if(!template)return;
+ drafting.value=true;form.prompt=template.prompt;form.negative_prompt=template.negative_prompt;form.steps=template.steps;form.aspect_ratio=template.aspect_ratio;
+}
 async function refresh() {
  if(!canEnterWorkspace(user.value)||refreshing)return;refreshing=true;
  try {
+  await loadTemplates();
+  await loadModelProfile();
   const [info, list, allActive]=await Promise.all([api.request<EngineStatus>('/status'),api.request<JobList>(`/jobs?page=${currentPage.value}&page_size=12${filter.value ? `&status=${filter.value}`:''}`),api.request<JobList>('/jobs?page=1&page_size=1&status=queued'),]);
   if(!user.value)return;status.value=info;jobs.value=list.items;total.value=list.total;
   // Running jobs may be outside the filtered/page results; backend enforces the same active limit.
@@ -60,12 +87,15 @@ async function refresh() {
 }
 async function navigate(value:string) {if(!canEnterWorkspace(user.value))return;page.value=value;clearMessages();if(value==='users')await loadUsers();else await refresh();}
 async function generate() {
- await run(async()=>{if(!form.prompt.trim())throw new Error('请先描述你想生成的画面。');const job=await api.request<Job>('/jobs',{method:'POST',body:{...form,seed:form.seed??Math.floor(Math.random()*4294967296)}});drafting.value=false;selected.value=job;currentPage.value=1;filter.value=null;active.value=true;await refresh();notice.value='任务已加入队列。可留在此页等待，或稍后到图库查看。';});
+ await run(async()=>{if(!form.prompt.trim())throw new Error('请先描述你想生成的画面。');const job=await api.request<Job>('/jobs',{method:'POST',body:{...form,template_id:selectedTemplate.value,seed:form.seed??Math.floor(Math.random()*4294967296)},headers:{'Idempotency-Key':crypto.randomUUID()}});drafting.value=false;selected.value=job;currentPage.value=1;filter.value=null;active.value=true;await refresh();notice.value='任务已加入队列。可留在此页等待，或稍后到图库查看。';});
 }
-async function cancel(job:Job) {await run(async()=>{await api.request(`/jobs/${encodeURIComponent(job.id)}/cancel`,{method:'POST'});await refresh();notice.value='已取消排队任务。';});}
+async function cancel(job:Job) {await run(async()=>{const updated=await api.request<Job>(`/jobs/${encodeURIComponent(job.id)}/cancel`,{method:'POST'});await refresh();notice.value=updated.status==='running'?'已请求取消，等待推理服务确认。':'已取消排队任务。';});}
+async function saveFeedback(job:Job) {
+ await run(async()=>{const updated=await api.request<Job>(`/jobs/${encodeURIComponent(job.id)}/feedback`,{method:'POST',body:{...feedback}});selected.value=updated;const index=jobs.value.findIndex(item=>item.id===updated.id);if(index>=0)jobs.value[index]=updated;notice.value='反馈已记录，将用于后续模板与参数评测。';});
+}
 async function remove(job:Job) {await run(async()=>{await api.request(`/jobs/${encodeURIComponent(job.id)}`,{method:'DELETE'});if(selected.value?.id===job.id)selected.value=null;detailOpen.value=false;if(jobs.value.length===1&&currentPage.value>1)currentPage.value--;await refresh();notice.value='记录及平台图片副本已删除。';});}
 function reuse(job:Job) {drafting.value=true;Object.assign(form,{prompt:job.prompt,negative_prompt:job.negative_prompt,steps:job.steps,seed:job.seed,aspect_ratio:inferAspect(job)});selected.value=job;detailOpen.value=false;page.value='studio';notice.value='参数已载入，可修改后再次生成。';}
-function view(job:Job) {drafting.value=false;selected.value=job;detailOpen.value=true;}
+function view(job:Job) {drafting.value=false;selected.value=job;feedback.rating=job.rating??0;feedback.category=job.feedback_category??'none';feedback.note=job.feedback_note??'';detailOpen.value=true;}
 async function setFilter(value:string|null) {filter.value=value;currentPage.value=1;await refresh();}
 async function changePage(value:number) {currentPage.value=value;await refresh();}
 async function loadUsers() {if(!canEnterWorkspace(user.value))return;try{users.value=(await api.request<{items:User[]}>('/admin/users')).items;}catch(e){message(e);}}
@@ -137,15 +167,17 @@ onUnmounted(()=>{disposeTheme?.stop();clearInterval(timer);window.removeEventLis
    </nav></template>
    <template #header><div class="topbar"><div class="breadcrumb">创作空间 <span>/</span> <strong>{{titles[page]}}</strong></div><div class="topbar-right"><span class="engine-pill" :class="{online:status?.engine_online}"><i></i>{{status?.engine_online?'引擎在线':'引擎离线'}}</span><NSelect aria-label="主题模式" class="theme-control" :value="selectedTheme" :options="themeOptions" @update:value="setTheme"/><div class="user-chip"><span class="avatar">{{user.username.slice(0,1).toUpperCase()}}</span><span>{{user.username}}<small>{{user.role==='admin'?'管理员':'创作者'}}</small></span></div><NButton quaternary size="small" @click="logout">退出</NButton></div></div></template>
    <template #content><main class="workspace" :class="{'studio-workspace':page==='studio'}">
-    <header class="page-heading"><div><h1>{{titles[page]}}</h1><p>{{page==='studio'?'将脑海中的画面，变成看得见的作品。':page==='gallery'?'每一次灵感，都在这里留下痕迹。':'为每位创作者保留独立的空间。'}}</p></div><span v-if="page!=='users'" class="queue-summary">共享队列 <strong>{{status?.queue_length??'—'}}</strong> 个等待 <span>·</span> {{status?.running?'GPU 正在工作':'GPU 空闲'}}</span></header>
+    <header class="page-heading"><div><h1>{{titles[page]}}</h1><p>{{page==='studio'?'将脑海中的画面，变成看得见的作品。':page==='gallery'?'每一次灵感，都在这里留下痕迹。':'为每位创作者保留独立的空间。'}}</p></div><span v-if="page!=='users'" class="queue-summary">共享队列 <strong>{{status?.queue_length??'—'}}</strong> 个等待 <span>·</span> {{status?.running?'GPU 正在工作':'GPU 空闲'}}<template v-if="status?.estimated_wait_seconds"><span>·</span>预计等待约 {{Math.ceil(status.estimated_wait_seconds/60)}} 分钟</template></span></header>
     <NAlert v-if="error" type="error" closable class="feedback" role="alert" @close="error=''">{{error}}</NAlert><NAlert v-if="notice" type="success" closable class="feedback" role="status" @close="notice=''">{{notice}}</NAlert>
     <NAlert v-if="status&&!status.engine_online&&page==='studio'" type="warning" class="feedback">推理服务尚未就绪。请启动本机 MOSS 引擎后刷新状态；离线时不会开始生成。</NAlert>
     <NAlert v-if="status?.worker_online===false&&page==='studio'" type="warning" class="feedback">任务调度服务已暂停。请启动后台 worker 后再生成；已有记录仍可查看。</NAlert>
     <div v-if="page==='studio'" class="studio-grid">
      <form class="parameters panel" @submit.prevent="generate"><div class="panel-title"><h2>创作参数</h2><span class="muted">固定模型</span></div><div class="model-block"><span class="model-symbol">M</span><div><strong>MOSS-Image</strong><small>本地文生图 · {{formDimensions.width}} × {{formDimensions.height}}</small></div><span class="model-check">✓</span></div>
+      <label for="template">配图场景</label>
+      <NSelect id="template" aria-label="配图场景" :value="selectedTemplate??''" :options="[{label:'自定义（不使用模板）',value:''},...templateOptions]" @update:value="value=>applyTemplate(value||null)"/>
       <label for="prompt">画面描述 <span class="required">*</span></label><NInput id="prompt" v-model:value="form.prompt" type="textarea" :autosize="{minRows:3,maxRows:6}" maxlength="4000" show-count placeholder="描述主体、场景、光线和风格，例如：清晨窗边的一壶红茶，陶瓷质感，自然柔光，静物摄影。" required />
       <label for="aspect-ratio">画幅尺寸</label><NSelect id="aspect-ratio" aria-label="画幅尺寸" :value="form.aspect_ratio" :options="aspectOptions" @update:value="setAspect"/>
-      <label for="steps">采样步数</label><NSelect id="steps" aria-label="采样步数" v-model:value="form.steps" :options="[{label:'8 步 · 快速探索',value:8},{label:'16 步 · 均衡创作',value:16},{label:'20 步 · 细节优先',value:20}]"/>
+      <label for="steps">采样步数</label><NSelect id="steps" aria-label="采样步数" v-model:value="form.steps" :options="stepOptions"/>
       <details class="advanced-controls"><summary>高级设置 · 排除内容与随机种子</summary>
       <div class="field-label"><label for="negative">不希望出现的内容</label><span>可选</span></div><NInput id="negative" v-model:value="form.negative_prompt" type="textarea" :autosize="{minRows:2,maxRows:4}" maxlength="2000" placeholder="例如：模糊、文字、水印"/>
       <div class="field-label"><label for="seed">随机种子</label><NButton text size="tiny" @click="form.seed=null">使用随机</NButton></div><NInputNumber id="seed" v-model:value="form.seed" :min="0" :max="4294967295" :precision="0" placeholder="留空随机生成" :show-button="false"/>
@@ -154,7 +186,7 @@ onUnmounted(()=>{disposeTheme?.stop();clearInterval(timer);window.removeEventLis
       <VbenButton type="submit" class="generate-button" :loading="busy" :disabled="active||!status?.engine_online||status?.worker_online===false||!form.prompt.trim()"><span class="sparkle">✦</span>{{active?'等待当前任务完成':'开始生成'}}</VbenButton>
      </form>
      <section class="canvas panel" :style="{'--preview-scale':previewDimensions.width/previewDimensions.height}"><div class="panel-title"><h2>作品预览</h2><NTag v-if="selected" :type="statusType(selected.status)" size="small" :bordered="false">{{labels[selected.status]}}</NTag><span v-else class="muted">等待灵感</span></div>
-      <div class="canvas-stage" :style="{aspectRatio:previewRatio}" :class="{hasImage:image(selected),'is-portrait':previewDimensions.height>previewDimensions.width}"><img v-if="image(selected)" :src="image(selected)" :alt="selected?.prompt" @click="detailOpen=true"><GenerationWaiting v-else-if="selected&&(selected.status==='queued'||selected.status==='running')" :status="selected.status" :queue-position="selected.queue_position" @cancel="cancel(selected!)"/><div v-else class="canvas-empty" aria-live="polite"><div class="canvas-placeholder" :class="{processing:selected?.status==='running'}"><svg viewBox="0 0 48 48"><rect x="6" y="6" width="36" height="36" rx="5"/><path d="m7 32 11-11 9 9 5-5 10 10"/><circle cx="31" cy="17" r="3"/></svg></div><h3>{{selected?labels[selected.status]:'你的下一幅作品，从这里开始'}}</h3><p v-if="!selected">在左侧描述画面，点击「开始生成」。<br>生成的作品仅对你可见。</p><p v-else-if="selected.status==='queued'">队列位置：{{selected.queue_position??'等待确认'}}<br>轮到你时会自动开始，无需重复提交。</p><p v-else-if="selected.status==='running'">正在本机 GPU 上生成，请耐心等待。<br>完成后预览将自动更新。</p><p v-else-if="selected.status==='failed'">{{selected.error||'本次任务未完成，请检查引擎状态后重试。'}}</p><p v-else>排队任务已取消。可调整参数重新开始。</p><NButton v-if="selected?.status==='queued'" :disabled="busy" @click="cancel(selected)">取消排队</NButton></div></div>
+      <div class="canvas-stage" :style="{aspectRatio:previewRatio}" :class="{hasImage:image(selected),'is-portrait':previewDimensions.height>previewDimensions.width}"><img v-if="image(selected)" :src="image(selected)" :alt="selected?.prompt" @click="selected&&view(selected)"><GenerationWaiting v-else-if="selected&&(selected.status==='queued'||selected.status==='running')" :status="selected.status" :queue-position="selected.queue_position" :cancel-requested="selected.cancel_requested" :wait-seconds="status?.estimated_wait_seconds??null" @cancel="cancel(selected!)"/><div v-else class="canvas-empty" aria-live="polite"><div class="canvas-placeholder" :class="{processing:selected?.status==='running'}"><svg viewBox="0 0 48 48"><rect x="6" y="6" width="36" height="36" rx="5"/><path d="m7 32 11-11 9 9 5-5 10 10"/><circle cx="31" cy="17" r="3"/></svg></div><h3>{{selected?labels[selected.status]:'你的下一幅作品，从这里开始'}}</h3><p v-if="!selected">在左侧描述画面，点击「开始生成」。<br>生成的作品仅对你可见。</p><p v-else-if="selected.status==='queued'">队列位置：{{selected.queue_position??'等待确认'}}<br>轮到你时会自动开始，无需重复提交。</p><p v-else-if="selected.status==='running'">正在本机 GPU 上生成，请耐心等待。<br>完成后预览将自动更新。</p><p v-else-if="selected.status==='failed'">{{errorText(selected)||'本次任务未完成，请检查引擎状态后重试。'}}</p><p v-else>排队任务已取消。可调整参数重新开始。</p><NButton v-if="selected?.status==='queued'" :disabled="busy" @click="cancel(selected)">取消排队</NButton></div></div>
       <div class="canvas-footer"><div><strong>{{previewDimensions.width}} × {{previewDimensions.height}}</strong><span>{{selected?`${selected.steps} 步 · 种子 ${selected.seed}`:'所选画幅 · PNG 格式'}}</span></div><div class="canvas-actions"><NButton v-if="selected" secondary @click="reuse(selected)">复用参数</NButton><a v-if="image(selected)" class="download-button" :href="`${image(selected)}?download=true`" download>下载 PNG</a></div></div>
      </section>
     </div>
@@ -165,7 +197,7 @@ onUnmounted(()=>{disposeTheme?.stop();clearInterval(timer);window.removeEventLis
     <footer class="workspace-footer"><span>MOSS Studio</span><span>本地推理，私有创作。图像内容不会因主题切换而反色。</span></footer>
    </main></template>
   </VbenAdminLayout>
-  <NModal v-if="canEnterWorkspace(user)" v-model:show="detailOpen" preset="card" title="作品详情" class="detail-modal" :style="{width:'min(900px, 94vw)'}"><div v-if="selected" class="detail-layout"><div class="detail-image"><img v-if="image(selected)" :src="image(selected)" :alt="selected.prompt"><NTag v-else :type="statusType(selected.status)">{{labels[selected.status]}}</NTag></div><div class="detail-info"><NTag :type="statusType(selected.status)" :bordered="false">{{labels[selected.status]}}</NTag><h3>画面描述</h3><p class="prompt-text">{{selected.prompt}}</p><h3>排除内容</h3><p class="prompt-text muted">{{selected.negative_prompt||'未设置'}}</p><dl><dt>参数</dt><dd>{{selected.steps}} 步 · {{selected.width}} × {{selected.height}}</dd><dt>种子</dt><dd>{{selected.seed}}</dd><dt>创建时间</dt><dd>{{date(selected.created_at)}}</dd></dl><NAlert v-if="selected.error" type="error">{{selected.error}}</NAlert><div class="detail-actions"><NButton type="primary" @click="reuse(selected)">复用参数</NButton><a v-if="image(selected)" class="download-button" :href="`${image(selected)}?download=true`" download>下载 PNG</a><NButton v-if="selected.status==='queued'" @click="cancel(selected)">取消排队</NButton><NPopconfirm v-if="!['queued','running'].includes(selected.status)" @positive-click="remove(selected)"><template #trigger><NButton type="error" secondary>删除记录</NButton></template>删除这条记录和平台图片副本？此操作无法撤销。</NPopconfirm></div></div></div></NModal>
+  <NModal v-if="canEnterWorkspace(user)" v-model:show="detailOpen" preset="card" title="作品详情" class="detail-modal" :style="{width:'min(900px, 94vw)'}"><div v-if="selected" class="detail-layout"><div class="detail-image"><img v-if="image(selected)" :src="image(selected)" :alt="selected.prompt"><NTag v-else :type="statusType(selected.status)">{{labels[selected.status]}}</NTag></div><div class="detail-info"><NTag :type="statusType(selected.status)" :bordered="false">{{labels[selected.status]}}</NTag><h3>画面描述</h3><p class="prompt-text">{{selected.prompt}}</p><h3>排除内容</h3><p class="prompt-text muted">{{selected.negative_prompt||'未设置'}}</p><dl><dt>参数</dt><dd>{{selected.steps}} 步 · {{selected.width}} × {{selected.height}}</dd><dt>种子</dt><dd>{{selected.seed}}</dd><dt>创建时间</dt><dd>{{date(selected.created_at)}}</dd></dl><NAlert v-if="selected.error||selected.error_code" type="error">{{errorText(selected)}}</NAlert><div v-if="selected.status==='succeeded'" class="detail-feedback" style="display:flex;flex-direction:column;gap:8px;margin-top:14px"><h3>结果反馈</h3><NRate v-model:value="feedback.rating" :count="5"/><NSelect aria-label="问题分类" :value="feedback.category" :options="feedbackCategories" @update:value="value=>feedback.category=value"/><NInput v-model:value="feedback.note" type="textarea" :autosize="{minRows:2,maxRows:3}" maxlength="500" placeholder="可选：补充主题、构图或画面瑕疵说明"/><NButton size="small" :disabled="!feedback.rating||busy" @click="saveFeedback(selected)">保存反馈</NButton></div><div class="detail-actions"><NButton type="primary" @click="reuse(selected)">复用参数</NButton><a v-if="image(selected)" class="download-button" :href="`${image(selected)}?download=true`" download>下载 PNG</a><NButton v-if="selected.status==='queued'" @click="cancel(selected)">取消排队</NButton><NButton v-else-if="selected.status==='running'&&!selected.cancel_requested" @click="cancel(selected)">请求取消生成</NButton><NPopconfirm v-if="!['queued','running'].includes(selected.status)" @positive-click="remove(selected)"><template #trigger><NButton type="error" secondary>删除记录</NButton></template>删除这条记录和平台图片副本？此操作无法撤销。</NPopconfirm></div></div></div></NModal>
   <NModal v-if="canEnterWorkspace(user)" :show="!!resetUser" preset="card" title="重置密码" :style="{width:'420px',maxWidth:'94vw'}" @update:show="v=>{if(!v){resetUser=null;resetPassword=''}}"><form @submit.prevent="savePassword"><p class="muted">为 {{resetUser?.username}} 设置新密码，已有会话会立即失效。</p><label for="reset-password">新密码</label><NInput id="reset-password" v-model:value="resetPassword" type="password" autocomplete="new-password" show-password-on="click" placeholder="至少 10 个字符" required/><NButton class="create-user-button" attr-type="submit" type="primary" :loading="busy" :disabled="resetPassword.length<10">确认重置</NButton><NAlert v-if="error" class="feedback" type="error">{{error}}</NAlert></form></NModal>
  </NConfigProvider>
 </template>

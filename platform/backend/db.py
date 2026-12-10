@@ -48,6 +48,33 @@ class Database:
             for side in ('width', 'height'):
                 if side not in job_columns:
                     c.execute(f'ALTER TABLE jobs ADD COLUMN {side} INTEGER NOT NULL DEFAULT 512')
+            # 可靠性/交付补充字段：幂等标识、引擎核对、取消意图、配置快照与反馈。
+            job_extensions = {
+                'request_id': 'TEXT',
+                'error_code': 'TEXT',
+                'submission_state': "TEXT NOT NULL DEFAULT 'submitted'",
+                'cancel_requested': 'INTEGER NOT NULL DEFAULT 0',
+                'cancel_state': "TEXT NOT NULL DEFAULT 'none'",
+                'submitted_at': 'TEXT',
+                'attempt': 'INTEGER NOT NULL DEFAULT 1',
+                'source_job_id': 'TEXT',
+                'template_id': 'TEXT',
+                'template_version': 'INTEGER',
+                'workflow_version': 'TEXT',
+                'workflow_fingerprint': 'TEXT',
+                'model_id': 'TEXT',
+                'params_json': 'TEXT',
+                'rating': 'INTEGER',
+                'feedback_category': 'TEXT',
+                'feedback_note': 'TEXT',
+                'feedback_at': 'TEXT',
+            }
+            for name, declaration in job_extensions.items():
+                if name not in job_columns:
+                    c.execute(f'ALTER TABLE jobs ADD COLUMN {name} {declaration}')
+            # 同一用户的同一请求标识只能对应一条业务任务，重复提交返回原任务。
+            c.execute('CREATE UNIQUE INDEX IF NOT EXISTS jobs_owner_request '
+                      'ON jobs(owner_id,request_id) WHERE request_id IS NOT NULL')
             c.execute('PRAGMA journal_mode=WAL')
 
     def connect(self):

@@ -3,18 +3,19 @@ import hashlib
 import json
 import logging
 import os
+import socket
 import ssl
-from pathlib import Path
-import re
 import subprocess
 import sys
 import time
-from urllib.parse import quote, urlencode, urlparse
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, ProxyHandler, build_opener, HTTPSHandler
 import uuid
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode, urlparse
+from urllib.request import Request, ProxyHandler, build_opener, HTTPSHandler
 
 from PIL import Image
+from . import workflow as workflow_contract
 from .formats import job_dimensions
 from .winprocess import watch_windows_tree
 
@@ -24,9 +25,38 @@ log = logging.getLogger(__name__)
 class EngineError(RuntimeError):
     """Safe user-visible inference failure."""
 
+    def __init__(self, message='生成失败，请稍后重试或联系管理员。', code='engine_error'):
+        super().__init__(message)
+        self.code = code
+
 
 class EngineUnsafe(EngineError):
     """Cannot confirm GPU stopped: worker must not dispatch another job."""
+
+    def __init__(self, message):
+        super().__init__(message, 'engine_unsafe')
+
+
+class EngineCancelled(EngineError):
+    """User-requested cancellation confirmed by the engine."""
+
+    def __init__(self, message='任务已取消。'):
+        super().__init__(message, 'cancelled')
+
+
+def classify_error(exc):
+    """把异常收敛为可展示、可统计的错误类型。"""
+    if isinstance(exc, EngineError):
+        return exc.code
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return 'timeout'
+    if isinstance(exc, HTTPError):
+        return 'param_invalid' if 400 <= exc.code < 500 else 'engine_error'
+    if isinstance(exc, (URLError, ConnectionError, OSError)):
+        return 'engine_offline'
+    if isinstance(exc, ValueError):
+        return 'param_invalid'
+    return 'internal'
 
 
 class ComfyEngine:
@@ -46,6 +76,9 @@ class ComfyEngine:
         self._log_file = None
         self._cleanup_wait = 15.0
         self._cancel_timeout = 60.0
+        # worker 执行单个任务时注入：提交确认回调与运行中取消检查。
+        self.on_submitted = None
+        self.cancel_check = None
 
     def _request(self, path, payload=None):
         body = None if payload is None else json.dumps(payload).encode('utf-8')
@@ -153,24 +186,11 @@ class ComfyEngine:
             self._log_file = None
 
     def workflow(self, job):
-        if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', job['id']):
-            raise ValueError('Invalid job id')
-        if type(job['steps']) is not int or job['steps'] not in (8, 16, 20):
-            raise ValueError('Invalid steps')
-        if type(job['seed']) is not int or not 0 <= job['seed'] <= 2**32 - 1:
-            raise ValueError('Invalid seed')
-        if not isinstance(job['prompt'], str) or not job['prompt'].strip() or len(job['prompt']) > 4000:
-            raise ValueError('Invalid prompt')
-        if not isinstance(job.get('negative_prompt', ''), str) or len(job.get('negative_prompt', '')) > 4000:
-            raise ValueError('Invalid negative prompt')
-        graph = json.loads((self.settings.root / 'workflow-api-8steps.json').read_text(encoding='utf-8-sig'))
-        graph['4']['inputs']['text'] = job['prompt']
-        graph['5']['inputs']['text'] = job.get('negative_prompt', '')
-        graph['8']['inputs'].update(seed=job['seed'], steps=job['steps'])
-        width, height = job_dimensions(job)
-        graph['6']['inputs'].update(width=width, height=height, batch_size=1)
-        graph['10']['inputs']['filename_prefix'] = 'platform_' + job['id']
-        return graph
+        """按契约生成执行图；业务参数错误抛 ValueError，契约问题转为引擎错误。"""
+        try:
+            return workflow_contract.build_graph(self.settings.root, job)
+        except workflow_contract.WorkflowContractError as exc:
+            raise EngineError('工作流配置不可用，请联系管理员。', 'workflow_invalid') from exc
 
     def _result_bytes(self, filename, subfolder, output):
         """Local engines expose the file under output/; remote engines must be downloaded via /view."""
@@ -188,20 +208,25 @@ class ComfyEngine:
         status = history.get('status', {})
         if status.get('status_str') != 'success' or status.get('completed') is not True:
             log.error('Engine execution failed for %s: %r', job['id'], history.get('status'))
-            raise EngineError('生成失败，请稍后重试或联系管理员。')
+            raise EngineError('生成失败，请稍后重试或联系管理员。', 'inference_failed')
         images = history.get('outputs', {}).get('10', {}).get('images', [])
         if len(images) != 1 or images[0].get('type') != 'output':
-            raise EngineError('生成结果无效，请联系管理员。')
+            raise EngineError('生成结果无效，请联系管理员。', 'result_invalid')
         item = images[0]
         filename, subfolder = item['filename'], item.get('subfolder', '')
         if not isinstance(filename, str) or '/' in filename or '\\' in filename or filename in ('.', '..'):
-            raise EngineError('生成结果无效，请联系管理员。')
+            raise EngineError('生成结果无效，请联系管理员。', 'result_invalid')
         output = (self.settings.root / 'output').resolve()
+        dest = self.settings.data_dir / 'images' / (job['id'] + '.png')
+        temporary = dest.with_suffix('.png.part')
         try:
             data = self._result_bytes(filename, subfolder, output)
+        except EngineError:
+            raise
+        except Exception as exc:
+            raise EngineError('生成结果下载失败，请联系管理员。', 'result_invalid') from exc
+        try:
             self.workflow(job)  # validates id before constructing a private destination
-            dest = self.settings.data_dir / 'images' / (job['id'] + '.png')
-            temporary = dest.with_suffix('.png.part')
             sha = hashlib.sha256()
             with open(temporary, 'wb') as tmp:
                 tmp.write(data)
@@ -214,13 +239,17 @@ class ComfyEngine:
             except Exception:
                 temporary.unlink(missing_ok=True)
                 raise
+            # 同目录内原子改名：校验通过的完整文件才会成为可交付作品。
             temporary.replace(dest)
             return dict(image_path='images/' + dest.name,
                         image_sha256=sha.hexdigest(), elapsed_seconds=round(elapsed, 3))
         except EngineError:
             raise
+        except OSError as exc:
+            temporary.unlink(missing_ok=True)
+            raise EngineError('作品保存失败，请联系管理员。', 'storage_failed') from exc
         except Exception as exc:
-            raise EngineError('生成图片校验失败，请联系管理员。') from exc
+            raise EngineError('生成图片校验失败，请联系管理员。', 'result_invalid') from exc
 
     def recover(self, prompt_id):
         history = self._request('/history/' + quote(prompt_id, safe=''))
@@ -261,9 +290,15 @@ class ComfyEngine:
 
     def _wait_result(self, job, prompt_id, stop_event, started):
         while True:
+            if self.cancel_check and self.cancel_check():
+                # 只有引擎确认移除该 prompt 后才视为取消成功，否则 cancel() 抛 EngineUnsafe。
+                self.cancel(prompt_id)
+                raise EngineCancelled()
             if stop_event.is_set() or time.monotonic() - started >= self.settings.task_timeout:
                 self.cancel(prompt_id)
-                raise EngineError('任务已停止。' if stop_event.is_set() else '生成超时，请稍后重试。')
+                if stop_event.is_set():
+                    raise EngineError('任务已停止。', 'stopped')
+                raise EngineError('生成超时，请稍后重试。', 'timeout')
             try:
                 state = self.recover(prompt_id)
             except HTTPError:
@@ -271,7 +306,7 @@ class ComfyEngine:
             except (OSError, URLError):
                 # Loading can stall HTTP responses. Keep the durable prompt id; never resubmit.
                 if self._process is not None and self._process.poll() is not None:
-                    raise EngineError('推理进程已退出，请查看引擎日志。')
+                    raise EngineError('推理进程已退出，请查看引擎日志。', 'engine_crashed')
                 log.warning('Inference status temporarily unavailable; keeping prompt %s', prompt_id)
                 stop_event.wait(1)
                 continue
@@ -279,17 +314,25 @@ class ComfyEngine:
                 # history is committed when the queue task is removed.
                 return self.save_result(job, state['history'], time.monotonic() - started)
             if state['state'] == 'missing':
-                raise EngineError('推理任务记录丢失，请重新提交。')
+                raise EngineError('推理任务记录丢失，请重新提交。', 'engine_lost')
             stop_event.wait(1)
 
     def resume(self, job, stop_event):
         prompt_id = job.get('prompt_id')
         if not prompt_id:
             # Before submission the UUID is durably stored, so no id means no POST.
-            raise EngineError('服务重启前任务未提交，请重新生成。')
+            raise EngineError('服务重启前任务未提交，请重新生成。', 'not_submitted')
         try:
             return self._wait_result(job, prompt_id, stop_event, time.monotonic())
         except EngineUnsafe:
+            raise
+        except EngineCancelled:
+            raise
+        except EngineError as exc:
+            # 已确认取消或任务已完成（保存/校验失败）时，取消接口只会产生误判。
+            if exc.code in ('timeout', 'stopped', 'result_invalid', 'inference_failed', 'storage_failed', 'engine_lost'):
+                raise
+            self.cancel(prompt_id)
             raise
         except Exception:
             self.cancel(prompt_id)
@@ -300,9 +343,11 @@ class ComfyEngine:
         for attempt in range(2):
             prompt_id = None
             history = None
+            started = None
+            submit_unknown = False
             try:
                 if not self.ensure_ready(stop_event):
-                    raise EngineError('推理服务离线，请联系管理员。')
+                    raise EngineError('推理服务离线，请联系管理员。', 'engine_offline')
                 if self._ids(self.queue()):
                     raise EngineUnsafe('推理服务有未协调任务，队列已暂停。')
                 self.reset_if_used(stop_event)
@@ -311,35 +356,68 @@ class ComfyEngine:
                     self._request('/free', {'unload_models': True, 'free_memory': True})
                     # External services remain untouched; /free has no completion acknowledgment.
                     if stop_event.wait(self._cleanup_wait):
-                        raise EngineError('任务已停止。')
+                        raise EngineError('任务已停止。', 'stopped')
                 if self._ids(self.queue()):
                     raise EngineUnsafe('推理服务忙碌，队列已暂停。')
                 if stop_event.is_set():
-                    raise EngineError('任务已停止。')
+                    raise EngineError('任务已停止。', 'stopped')
                 prompt_id = str(uuid.uuid4())
                 on_prompt(prompt_id)  # durable before HTTP POST, including ambiguous transport failure
                 started = time.monotonic()
                 if self._process is not None:
                     self._has_generated = True  # even a lost response may have loaded models
-                accepted = self._request('/prompt', {'prompt': graph, 'prompt_id': prompt_id, 'client_id': 'moss-platform'})
+                try:
+                    accepted = self._request('/prompt', {'prompt': graph, 'prompt_id': prompt_id, 'client_id': 'moss-platform'})
+                except HTTPError as exc:
+                    if 400 <= exc.code < 500:
+                        raise EngineError('生成参数被推理服务拒绝，请调整后重试。', 'param_invalid') from exc
+                    submit_unknown = True
+                    raise EngineError('提交结果未知，正在核对推理服务状态。', 'submit_unknown') from exc
+                except Exception as exc:
+                    # 传输中断时请求可能已被引擎接受：保留 prompt_id，先核对历史再决定。
+                    submit_unknown = True
+                    raise EngineError('提交结果未知，正在核对推理服务状态。', 'submit_unknown') from exc
                 if accepted.get('prompt_id') != prompt_id:
                     raise EngineUnsafe('推理服务任务标识异常，队列已暂停。')
+                if self.on_submitted:
+                    self.on_submitted(prompt_id)
                 return self._wait_result(job, prompt_id, stop_event, started)
             except EngineUnsafe:
                 raise
+            except EngineCancelled:
+                raise
             except Exception as exc:
-                if prompt_id:
+                # 已由 _wait_result 确认取消，或任务已完成但保存失败时，不再重复调用取消接口。
+                settled = isinstance(exc, EngineError) and exc.code in (
+                    'timeout', 'stopped', 'result_invalid', 'inference_failed', 'storage_failed', 'engine_lost')
+                if prompt_id and not settled:
+                    # 回应丢失但引擎其实已完成：先核对历史并就地采纳结果，避免重复推理。
+                    if submit_unknown:
+                        try:
+                            history = self._request('/history/' + quote(prompt_id, safe='')).get(prompt_id)
+                        except Exception:
+                            history = None
+                        if history and history.get('status', {}).get('completed') is True:
+                            return self.save_result(job, history, time.monotonic() - started)
                     self.cancel(prompt_id)
                     try:
                         history = self._request('/history/' + quote(prompt_id, safe='')).get(prompt_id)
                     except Exception:
                         pass
-                memory_error = history and any(word in json.dumps(history.get('status', {})).lower() for word in ('1455', 'out of memory', 'paging file'))
+                    if submit_unknown and history and history.get('status', {}).get('completed') is True:
+                        return self.save_result(job, history, time.monotonic() - started)
+                status_text = json.dumps(history.get('status', {}) if history else {}).lower()
+                memory_error = any(word in status_text for word in ('1455', 'out of memory', 'paging file', 'outofmemory'))
+                load_error = any(word in status_text for word in ('failed to load', 'error loading', 'cannot load', 'model load'))
                 if attempt == 0 and memory_error and self._process is not None and not stop_event.is_set():
                     log.warning('Restarting owned inference child after memory failure')
                     self.close()
                     continue
+                if memory_error:
+                    raise EngineError('显存或系统分页内存不足，生成失败，请稍后重试。', 'oom') from exc
+                if load_error:
+                    raise EngineError('模型加载失败，请联系管理员检查引擎日志。', 'model_load_failed') from exc
                 if isinstance(exc, EngineError):
                     raise
                 log.exception('Inference request failed')
-                raise EngineError('生成失败，请稍后重试或联系管理员。') from exc
+                raise EngineError('生成失败，请稍后重试或联系管理员。', classify_error(exc)) from exc

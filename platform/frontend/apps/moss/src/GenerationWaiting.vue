@@ -1,5 +1,5 @@
 <script setup lang="ts">
-defineProps<{status:'queued'|'running';queuePosition:number|null}>();
+defineProps<{status:'queued'|'running';queuePosition:number|null;cancelRequested?:boolean;waitSeconds?:number|null}>();
 defineEmits<{cancel:[]}>();
 </script>
 <template>
@@ -11,9 +11,11 @@ defineEmits<{cancel:[]}>();
   </div>
   <div class="waiting-copy"><h3>{{status==='queued'?'灵感已就位，等待画笔':'正在把想象绘成画面'}}</h3>
    <p v-if="status==='queued'">队列位置：<strong>{{queuePosition??'等待确认'}}</strong>。轮到你时自动开始。</p>
+   <p v-else-if="cancelRequested">已请求取消，正在等待推理服务确认。</p>
    <p v-else>本机 GPU 正在生成，完成后自动呈现。</p>
+   <p v-if="waitSeconds"><small>当前队列预计需要约 {{Math.ceil(waitSeconds/60)}} 分钟（基于近期实测）。</small></p>
    <small>这里没有虚构进度，只有正在发生的创作。</small>
-   <button v-if="status==='queued'" type="button" class="waiting-cancel" @click="$emit('cancel')">取消排队</button>
+   <button v-if="status==='queued'||(status==='running'&&!cancelRequested)" type="button" class="waiting-cancel" @click="$emit('cancel')">{{status==='queued'?'取消排队':'请求取消生成'}}</button>
   </div>
  </div>
 </template>

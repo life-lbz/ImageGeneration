@@ -1,7 +1,6 @@
 packages:
   - apps/moss
   - internal/tsconfig
-  - packages/types
   - packages/@core/composables
   - packages/@core/base/design
   - packages/@core/base/icons

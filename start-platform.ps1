@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $python = if ($env:MOSS_PYTHON) { $env:MOSS_PYTHON } else { (Get-Command python -ErrorAction Stop).Source }
 $frontend = Join-Path $root 'platform\frontend'
-if (!(Test-Path -LiteralPath $python)) { throw '请先按 platform/README.md 安装平台独立环境。' }
+if (!(Test-Path -LiteralPath $python)) { throw '请先按项目 README.md 安装运行环境。' }
 
 if ($InitializeAdmin) {
     Push-Location (Join-Path $root 'platform')
@@ -20,7 +20,7 @@ if ($InitializeAdmin) {
 }
 
 & (Join-Path $root 'platform\start-frontend.ps1') -CheckOnly
-if (!(Test-Path -LiteralPath (Join-Path $frontend 'node_modules'))) { throw '请先安装前端依赖，详见platform/README.md。' }
+if (!(Test-Path -LiteralPath (Join-Path $frontend 'node_modules'))) { throw '请先安装前端依赖，详见项目 README.md。' }
 # Only verified project entrypoints/listeners may be stopped; never kill by image name.
 function Test-PlatformProcess($process) {
     if (!$process -or !$process.CommandLine) { return $false }

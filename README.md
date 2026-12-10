@@ -10,8 +10,8 @@
 
 ## 功能
 
-- **创作工作台**：正向/反向提示词、随机种子、8/16/20 步采样与图片预览。
-- **多画幅**：1:1（512×512）、16:9（768×432）、9:16（432×768）。
+- **创作工作台**：正向/反向提示词、随机种子、按模型档案提供采样步数与图片预览。
+- **多画幅**：默认 MOSS-Image 为 1:1（512×512）、16:9（768×432）、9:16（432×768）；切换 Qwen-Image 后为 1024 级画幅。
 - **私有图库**：生成记录分页、状态筛选、详情、参数复用、PNG 下载和删除确认。
 - **账号管理**：登录会话、首次强制改密、管理员创建/禁用账号及重置密码。
 - **共享 GPU 队列**：单任务串行执行、每用户一个活动任务、排队位置与状态查询。
@@ -34,7 +34,7 @@ Vue 3 / TypeScript / Vben / Naive UI
            单 worker 串行消费
                   │ 本机 HTTP
                   ▼
-       ComfyUI + MOSS-Image → PNG
+       ComfyUI + 模型档案（MOSS-Image / Qwen-Image） → PNG
                   │
                   ▼
        校验与私有存储 → 鉴权访问
@@ -47,7 +47,7 @@ Vue 3 / TypeScript / Vben / Naive UI
 | 前端 | Vue 3、TypeScript、Vben 核心布局、Naive UI、Vite |
 | 后端 | Python、FastAPI、Pydantic |
 | 存储 | SQLite（WAL）、本地私有文件目录 |
-| 推理 | ComfyUI、MOSS-Image 固定工作流、PyTorch / CUDA |
+| 推理 | ComfyUI、固定工作流（MOSS-Image / Qwen-Image）、PyTorch / CUDA |
 | 本地运行 | Windows PowerShell、conda 环境 `image_generation`、Node.js |
 
 ## 目录结构
@@ -68,7 +68,7 @@ ImageGeneration/
 ├── start-platform.ps1     # 前后端启动与重启
 ├── run_moss_compatible.py # 推理兼容入口
 ├── extra_model_paths.yaml
-└── workflow-api*.json     # 固定 API 工作流
+└── workflow-api-8steps.json # 固定 API 工作流
 ```
 
 模型、缓存、运行日志、虚拟环境及用户数据通过 `.gitignore` 排除。仓库只保留本页说明与 `models/模型说明.md`；模型权重统一部署在 GPU 主机，不随仓库分发。
@@ -80,18 +80,13 @@ ImageGeneration/
 - Windows，Python 3.12。
 - 支持 CUDA 的 NVIDIA GPU，以及与所选 PyTorch 构建匹配的驱动。
 - Node.js：遵循前端上游记录的 `^22.18.0 || ^24.12.0`；包管理器记录为 `pnpm@11.16.0`。
-- 足够的磁盘、可用内存和系统提交内存。开发机使用 RTX 4060 Laptop 8GB 显存、约 48GB 内存，这不是对所有配置的最低要求或运行保证。
+- 足够的磁盘、可用内存和系统提交内存；具体需求取决于所选权重与工作流。
 
 模型文件大小不等于推理时的内存峰值；Windows 分页文件不足也可能导致加载失败。
 
 ### 2. 获取源码
 
-```powershell
-git clone https://github.com/345488485/text-to-image.git ImageGeneration
-Set-Location ImageGeneration
-```
-
-后续命令均在项目根目录执行。启动脚本的解释器路径可用环境变量覆盖：`MOSS_PYTHON` 控制后端，`MOSS_INFERENCE_PYTHON` 控制推理子进程；本机默认指向 conda 环境 `image_generation`。
+将源码放到本地任意目录并进入项目根目录，后续命令均在此执行。启动脚本的解释器路径可用环境变量覆盖：`MOSS_PYTHON` 控制后端，`MOSS_INFERENCE_PYTHON` 控制推理子进程；默认使用当前 `python`，也可指向项目自己的 conda 环境。
 
 ### 3. 准备推理环境与模型
 
@@ -99,13 +94,27 @@ Set-Location ImageGeneration
 
 ComfyUI 源码应放在兼容入口所引用的 `.runtime/source/ComfyUI-master`。本仓库不提供一条命令完成模型部署的承诺。
 
-当前工作流使用以下权重（部署到 GPU 主机时目录结构需保持一致）：
+当前支持两套模型档案，通过环境变量 `MOSS_MODEL_PROFILE` 切换（默认 `moss`）。两套权重都放在 GPU 主机的同一 `models/` 目录结构下，工作流文件名不同。
+
+**MOSS-Image（默认）**
 
 | 目录 | 文件 |
 | --- | --- |
 | `models/text_encoders/` | `qwen3.5_9b_w4a8_gptq.safetensors` |
 | `models/diffusion_models/` | `moss_image_sft_int8_convrot.safetensors` |
 | `models/vae/` | `flux2-vae_small.safetensors` |
+
+**Qwen-Image GGUF Q5（可选，中文增强）**：设置 `MOSS_MODEL_PROFILE=qwen-image` 后生效，需在 ComfyUI 安装 [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) 自定义节点。
+
+| 目录 | 文件 |
+| --- | --- |
+| `models/diffusion_models/` | `qwen-image-Q5_K_M.gguf` |
+| `models/text_encoders/` | `Qwen2.5-VL-7B-Instruct-Q5_K_M.gguf` |
+| `models/vae/` | `qwen_image_vae.safetensors` |
+
+Q5_K_M 约 20GB 权重，24GB 显存可运行；fp8 原版约 29GB，24GB 显存不适用。GGUF 文件命名以实际下载为准，需与 `platform/backend/models.py` 的档案及工作流节点保持一致。
+
+两套档案各自绑定工作流（`workflow-api-8steps.json` / `workflow-api-qwen20steps.json`）、步数与画幅：MOSS-Image 为 8/16/20 步、512 级画幅；Qwen-Image 为 20/30 步、1024 级画幅。切换后前端会自动读取 `/api/model` 更新步数与画幅选项。
 
 本机 `extra_model_paths.yaml` 仅在本地启动引擎时生效；GPU 主机需同步一份并调整 `base_path`。不要将权重提交到 Git。
 
@@ -150,7 +159,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-platform.ps1
 
 ### 配置与运行数据
 
-环境变量示例见 `platform/.env.example`。可配置数据目录、允许来源和 Cookie 安全选项；不要把真实凭据写入示例文件或提交到仓库。
+环境变量示例见 `platform/.env.example`。可配置数据目录、模型档案（`MOSS_MODEL_PROFILE`）、允许来源和 Cookie 安全选项；不要把真实凭据写入示例文件或提交到仓库。
 
 | 本地位置 | 内容 |
 | --- | --- |
@@ -184,7 +193,7 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 & python -m pytest .\platform\tests -q --basetemp ".\platform\.test-runs\manual-$stamp"
 ```
 
-测试目录应使用新的名称，避免覆盖旧记录。部分浏览器验收脚本使用开发机上的 Playwright 路径，其他机器需要调整。
+测试目录应使用新的名称，避免覆盖旧记录。浏览器验收脚本默认从 `playwright` 模块加载，可用环境变量 `PLAYWRIGHT_MODULE` 指向本地安装路径；截图与报告写入 `platform/logs/`。
 
 测试应区分三个层次：接口与队列逻辑、模拟 API 的浏览器交互、真实 GPU 出图。前两者通过，不等于模型部署成功。不要使用真实用户图片或重置用户密码进行破坏性测试。
 
