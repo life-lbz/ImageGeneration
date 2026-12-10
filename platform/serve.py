@@ -55,7 +55,7 @@ def main():
                         secure_cookie=os.getenv('MOSS_SECURE_COOKIE', '0') == '1')
     _setup_logging(settings.data_dir, args.verbose)
     log = logging.getLogger('serve')
-    log.info('Starting MOSS Studio backend on %s:%s (engine=%s, worker_enabled=%s)',
+    log.info('Starting ImageGeneration backend on %s:%s (engine=%s, worker_enabled=%s)',
              args.host, args.port, settings.engine_url, settings.worker_enabled)
     uvicorn.run(create_app(settings), host=args.host, port=args.port, workers=1, proxy_headers=False,
                 log_config=None, access_log=False)  # we own request logging

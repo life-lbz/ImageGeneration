@@ -140,7 +140,7 @@ def create_app(settings=None):
                 lock_file.close()
             app.state.engine.close()
 
-    app = FastAPI(title='MOSS Studio', lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title='ImageGeneration', lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.db = db
     app.state.settings = settings
     app.state.worker_thread = None

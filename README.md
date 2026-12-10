@@ -1,4 +1,4 @@
-# MOSS Studio
+# ImageGeneration
 
 **面向本地 GPU 的多人文生图工作台。**
 

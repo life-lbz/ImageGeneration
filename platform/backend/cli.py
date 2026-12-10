@@ -7,7 +7,7 @@ from .security import create_user
 
 
 def main():
-    parser = argparse.ArgumentParser(description='MOSS Studio 本地账号初始化')
+    parser = argparse.ArgumentParser(description='ImageGeneration 本地账号初始化')
     parser.add_argument('command', choices=['create-admin'])
     parser.add_argument('--username', required=True)
     args = parser.parse_args()
